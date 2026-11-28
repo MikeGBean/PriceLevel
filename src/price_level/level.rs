@@ -5,7 +5,7 @@ use crate::errors::{CapacityResource, ExhaustedCounter, PriceLevelError};
 use crate::execution::{MatchResult, TakerKind, Trade};
 use crate::orders::{Id, OrderType, OrderUpdate, Side, TimeInForce};
 use crate::price_level::order_queue::{
-    FrontAction, FrontOutcome, OrderQueue, ParkedSeqs, RemoveOutcome, UpdateDecision,
+    FrontAction, FrontOutcome, OrderQueue, ParkedSeqs, QueuePriority, RemoveOutcome, UpdateDecision,
 };
 use crate::price_level::requirements::{CounterHeadroom, MatchRequirements};
 use crate::price_level::snapshot::{BorrowedOrders, SnapshotAggregates, deserialize_plain_orders};
@@ -1142,13 +1142,31 @@ impl PriceLevel {
     ///
     /// Nothing is built on error.
     pub fn from_snapshot(snapshot: PriceLevelSnapshot) -> Result<Self, PriceLevelError> {
+        Self::from_snapshot_with_priority(snapshot, QueuePriority::Fifo)
+    }
+
+    /// As [`PriceLevel::from_snapshot`], restoring into a level with the given
+    /// time priority rule.
+    ///
+    /// The snapshot's orders vector is in matching order (front first) in both
+    /// modes, so a level snapshotted under `priority` and restored with the
+    /// same `priority` matches its makers in the same order as before. The
+    /// priority is runtime configuration and is not stored in the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As [`PriceLevel::from_snapshot`].
+    pub fn from_snapshot_with_priority(
+        snapshot: PriceLevelSnapshot,
+        priority: QueuePriority,
+    ) -> Result<Self, PriceLevelError> {
         let validated = snapshot.into_validated_restore()?;
 
         let order_count = validated.aggregates.order_count;
         // Fallible (issue #165): uniqueness was validated above, and a fresh
         // queue cannot exhaust its sequence on a `Vec`, but any insertion
         // failure is propagated rather than silently dropping an order.
-        let queue = OrderQueue::try_from(validated.orders)?;
+        let queue = OrderQueue::try_from_vec_with_priority(validated.orders, priority)?;
 
         // Pin the restored side alongside the restored count in the topology
         // word (issue #126). An empty snapshot restores Unpinned; a non-empty
@@ -1375,6 +1393,39 @@ impl PriceLevel {
             return Err(invalid_order_shards(shards));
         }
         Ok(Self::with_queue(price, OrderQueue::with_shards(shards)))
+    }
+
+    /// Create a new, empty price level with the given time priority rule
+    /// among its resting orders (see [`QueuePriority`]). Otherwise as
+    /// [`PriceLevel::new`].
+    #[must_use]
+    pub fn with_priority(price: u128, priority: QueuePriority) -> Self {
+        Self::with_queue(price, OrderQueue::with_priority(priority))
+    }
+
+    /// As [`PriceLevel::with_order_shards`], with the given time priority rule.
+    ///
+    /// # Errors
+    ///
+    /// As [`PriceLevel::with_order_shards`].
+    pub fn with_order_shards_and_priority(
+        price: u128,
+        shards: usize,
+        priority: QueuePriority,
+    ) -> Result<Self, PriceLevelError> {
+        if !(MIN_ORDER_SHARDS..=MAX_ORDER_SHARDS).contains(&shards) || !shards.is_power_of_two() {
+            return Err(invalid_order_shards(shards));
+        }
+        Ok(Self::with_queue(
+            price,
+            OrderQueue::with_shards_and_priority(shards, priority),
+        ))
+    }
+
+    /// The time priority rule among this level's resting orders.
+    #[must_use]
+    pub fn priority(&self) -> QueuePriority {
+        self.orders.priority()
     }
 
     /// Builds an empty level around an empty `orders` queue.
@@ -5205,10 +5256,22 @@ impl PriceLevel {
                     // nothing to roll back and the maker keeps its place. A
                     // sequence reserved for a decision the id validation then
                     // rejects is skipped, never reissued.
-                    let demote = if new_total > live_total {
-                        Some(queue.try_reserve_seq()?)
-                    } else {
-                        None
+                    //
+                    // LIFO: any change refreshes the order, so it takes a
+                    // fresh FRONT sequence; an amendment that changes nothing
+                    // keeps its place. FIFO: only an increase demotes (to the
+                    // back); a decrease keeps its place.
+                    let demote = match queue.priority() {
+                        QueuePriority::Fifo if new_total > live_total => {
+                            Some(queue.try_reserve_seq()?)
+                        }
+                        QueuePriority::Fifo => None,
+                        QueuePriority::Lifo
+                            if new_visible != old_visible || new_hidden != old_hidden =>
+                        {
+                            Some(queue.try_reserve_fresh_seq()?)
+                        }
+                        QueuePriority::Lifo => None,
                     };
 
                     // The counter plan is data only; `reserve` applies it once the
