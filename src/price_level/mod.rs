@@ -81,7 +81,7 @@ mod statistics;
 mod tests;
 
 pub use level::{PriceLevel, PriceLevelData};
-pub use order_queue::OrderQueue;
+pub use order_queue::{OrderQueue, QueuePriority};
 pub use requirements::{CounterHeadroom, MatchRequirements};
 pub use snapshot::{PriceLevelSnapshot, PriceLevelSnapshotPackage};
 pub use statistics::PriceLevelStatistics;

@@ -1456,7 +1456,7 @@ pub use orders::PegReferenceType;
 pub use orders::{Hash32, Id, OrderType, OrderUpdate, Side, TimeInForce};
 pub use price_level::{
     CounterHeadroom, MatchRequirements, OrderQueue, PriceLevel, PriceLevelData, PriceLevelSnapshot,
-    PriceLevelSnapshotPackage, PriceLevelStatistics,
+    PriceLevelSnapshotPackage, PriceLevelStatistics, QueuePriority,
 };
 pub use utils::{
     EntropySource, Price, Quantity, TimestampMs, UnixClock, UuidGenerator, setup_logger,

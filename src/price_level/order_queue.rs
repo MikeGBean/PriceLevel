@@ -117,6 +117,33 @@ fn update_id_mismatch(stored: Id, decided: Id) -> PriceLevelError {
     }
 }
 
+/// Time priority rule applied among the orders resting at one price level.
+///
+/// Price priority across levels is unchanged by this setting; it only decides
+/// which maker at a level is matched first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum QueuePriority {
+    /// First in, first out: the oldest resting order is matched first. A
+    /// quantity increase demotes the order to the back; a decrease keeps its
+    /// place. This is the default and the upstream behaviour.
+    #[default]
+    Fifo,
+    /// Last in, first out: the freshest resting order is matched first.
+    ///
+    /// * A new order joins the front.
+    /// * Any amendment that changes the order (quantity up or down) refreshes
+    ///   it to the front; an amendment that changes nothing keeps its place.
+    /// * A partial fill keeps the maker's place.
+    /// * An iceberg / reserve replenishment is not a fresh quote: the refreshed
+    ///   tranche moves to the back (lowest time priority), as under FIFO.
+    Lifo,
+}
+
+/// Sequence midpoint for LIFO queues: front reservations count down from
+/// `LIFO_SEQ_MID - 1`, back reservations (demotions, restored orders) count up
+/// from `LIFO_SEQ_MID`. Lower sequence = higher time priority in both modes.
+const LIFO_SEQ_MID: u64 = 1 << 63;
+
 /// A thread-safe queue of orders with specialized operations.
 ///
 /// Time priority (price-time / FIFO within the level) is maintained by an
@@ -152,6 +179,11 @@ pub struct OrderQueue {
     /// [`PriceLevelError::CounterExhausted`] and the counter stays put, so a
     /// sequence is never reused and an index entry is never overwritten.
     next_seq: AtomicU64,
+    /// LIFO only: the next front sequence to hand out, counting down. Unused
+    /// (and left at zero) for a FIFO queue.
+    next_front: AtomicU64,
+    /// The time priority rule among orders at this level.
+    priority: QueuePriority,
 }
 
 /// A fresh FIFO insertion sequence reserved from [`OrderQueue::try_reserve_seq`]
@@ -538,10 +570,29 @@ impl OrderQueue {
     /// compile-time checked [`DEFAULT_ORDER_SHARDS`].
     #[must_use]
     pub(crate) fn with_shards(shards: usize) -> Self {
+        Self::with_shards_and_priority(shards, QueuePriority::Fifo)
+    }
+
+    /// Create a new empty order queue with the given time priority rule.
+    #[must_use]
+    pub fn with_priority(priority: QueuePriority) -> Self {
+        Self::with_shards_and_priority(DEFAULT_ORDER_SHARDS, priority)
+    }
+
+    /// Create a new empty order queue with `shards` storage shards (already
+    /// validated, as for [`OrderQueue::with_shards`]) and the given priority.
+    #[must_use]
+    pub(crate) fn with_shards_and_priority(shards: usize, priority: QueuePriority) -> Self {
+        let (next_seq, next_front) = match priority {
+            QueuePriority::Fifo => (0, 0),
+            QueuePriority::Lifo => (LIFO_SEQ_MID, LIFO_SEQ_MID - 1),
+        };
         Self {
             orders: DashMap::with_shard_amount(shards),
             index: SkipMap::new(),
-            next_seq: AtomicU64::new(0),
+            next_seq: AtomicU64::new(next_seq),
+            next_front: AtomicU64::new(next_front),
+            priority,
         }
     }
 
@@ -568,6 +619,33 @@ impl OrderQueue {
             .map_err(|_| PriceLevelError::counter_exhausted(ExhaustedCounter::QueueSequence))
     }
 
+    /// The time priority rule this queue applies.
+    #[must_use]
+    #[inline]
+    pub fn priority(&self) -> QueuePriority {
+        self.priority
+    }
+
+    /// Reserve the sequence a **fresh** order takes: a new admission, or (LIFO
+    /// only) an amendment that refreshes the order.
+    ///
+    /// FIFO: the back, exactly [`OrderQueue::try_reserve_seq`]. LIFO: the
+    /// front, below every live sequence. Checked like `try_reserve_seq`: on
+    /// exhaustion nothing moves and [`PriceLevelError::CounterExhausted`] is
+    /// returned.
+    pub(crate) fn try_reserve_fresh_seq(&self) -> Result<ReservedSeq, PriceLevelError> {
+        match self.priority {
+            QueuePriority::Fifo => self.try_reserve_seq(),
+            QueuePriority::Lifo => self
+                .next_front
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    next.checked_sub(1)
+                })
+                .map(ReservedSeq)
+                .map_err(|_| PriceLevelError::counter_exhausted(ExhaustedCounter::QueueSequence)),
+        }
+    }
+
     /// Number of FIFO sequences that can still be reserved (issue #165).
     /// Exact while no concurrent admission or update reserves one (the
     /// fill-or-kill sweep holds the level's exclusive guard when it asks).
@@ -577,7 +655,18 @@ impl OrderQueue {
         // `next_seq <= u64::MAX` always, so `abs_diff` is exactly
         // `u64::MAX - next_seq`; it is total, so no unchecked subtraction is
         // needed to express it (issue #163 arithmetic policy).
-        u64::MAX.abs_diff(self.next_seq.load(Ordering::Relaxed))
+        let back = u64::MAX.abs_diff(self.next_seq.load(Ordering::Relaxed));
+        match self.priority {
+            QueuePriority::Fifo => back,
+            // Front reservations stop once `next_front` would go below zero;
+            // `next_front` itself is still reservable, so `next_front + 1`
+            // remain (it never exceeds `LIFO_SEQ_MID - 1`, so the checked add
+            // cannot fail). Report the tighter of the two directions.
+            QueuePriority::Lifo => match self.next_front.load(Ordering::Relaxed).checked_add(1) {
+                Some(front) => back.min(front),
+                None => back,
+            },
+        }
     }
 
     /// Test-only seeding seam (issue #165): place the sequence counter at
@@ -631,7 +720,7 @@ impl OrderQueue {
     /// nothing.
     #[cfg(test)]
     pub(crate) fn push(&self, order: Arc<OrderType<()>>) {
-        let Ok(seq) = self.try_reserve_seq() else {
+        let Ok(seq) = self.try_reserve_fresh_seq() else {
             return;
         };
         let seq = seq.get();
@@ -734,7 +823,7 @@ impl OrderQueue {
                 // Reserve the sequence first (checked, issue #165): on
                 // exhaustion nothing has been touched, and the caller's
                 // counter reservation below never has to be undone for it.
-                let seq = self.try_reserve_seq()?.get();
+                let seq = self.try_reserve_fresh_seq()?.get();
                 // Run the caller's reservation before publishing; on failure
                 // nothing has been inserted, so the level stays byte-identical
                 // once the caller unwinds its own partial reservation (the
@@ -1596,11 +1685,45 @@ impl OrderQueue {
     ///
     /// See above; on `Err` the partially built queue is dropped.
     pub(crate) fn try_from_vec(orders: Vec<Arc<OrderType<()>>>) -> Result<Self, PriceLevelError> {
-        let queue = OrderQueue::new();
+        Self::try_from_vec_with_priority(orders, QueuePriority::Fifo)
+    }
+
+    /// Builds a queue with the given priority holding `orders` in vector order
+    /// (the first element is the front, i.e. matched first) — the order
+    /// `snapshot_by_seq` produces, so a snapshot round-trip keeps the live
+    /// queue order in both modes.
+    ///
+    /// For LIFO the restored orders take back sequences (counting up from the
+    /// midpoint) so the vector order is kept, and later fresh orders still
+    /// land in front of all of them.
+    pub(crate) fn try_from_vec_with_priority(
+        orders: Vec<Arc<OrderType<()>>>,
+        priority: QueuePriority,
+    ) -> Result<Self, PriceLevelError> {
+        let queue = OrderQueue::with_priority(priority);
         for order in orders {
-            queue.try_push(order)?;
+            match priority {
+                QueuePriority::Fifo => queue.try_push(order)?,
+                QueuePriority::Lifo => queue.try_push_at_back(order)?,
+            }
         }
         Ok(queue)
+    }
+
+    /// Restore helper: insert `order` at the back (a fresh
+    /// [`OrderQueue::try_reserve_seq`] sequence) regardless of priority.
+    fn try_push_at_back(&self, order: Arc<OrderType<()>>) -> Result<(), PriceLevelError> {
+        let order_id = order.id();
+        match self.orders.entry(order_id) {
+            Entry::Occupied(_) => Err(PriceLevelError::DuplicateOrderId(order_id.to_string())),
+            Entry::Vacant(slot) => {
+                let seq = self.try_reserve_seq()?.get();
+                let guard = slot.insert((seq, order));
+                self.index.insert(seq, order_id);
+                drop(guard);
+                Ok(())
+            }
+        }
     }
 
     /// Check if the queue is empty
@@ -1643,7 +1766,9 @@ impl fmt::Debug for OrderQueue {
             Ok(orders) => out.field("orders", orders),
             Err(err) => out.field("orders", &format_args!("<unavailable: {err}>")),
         };
-        out.field("next_seq", &next_seq).finish_non_exhaustive()
+        out.field("next_seq", &next_seq)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
     }
 }
 

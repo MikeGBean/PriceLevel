@@ -13,6 +13,7 @@ pub use crate::orders::PegReferenceType;
 pub use crate::orders::{Hash32, Id, OrderType, OrderUpdate, Side, TimeInForce};
 pub use crate::price_level::{
     CounterHeadroom, MatchRequirements, OrderQueue, PriceLevel, PriceLevelData, PriceLevelSnapshot,
+    QueuePriority,
 };
 pub use crate::utils::{
     EntropySource, Price, Quantity, TimestampMs, UnixClock, UuidGenerator, setup_logger,
